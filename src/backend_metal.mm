@@ -589,7 +589,25 @@ kernel void k_mv_smooth_and_stats(
     smoothFwd.write(float4(mf.x, mf.y, confF, sValF), gid);
     smoothBwd.write(float4(mb.x, mb.y, confB, sValB), gid);
 
-    atomic_fetch_add_explicit(sadAccum, uint(sValF * 1000.0f), memory_order_relaxed);
+    // Exclude static letterbox black bars (2.39:1 etc.) so black borders never dilute scene-cut statistics
+    float minLP = lumP[0], maxLP = lumP[0], minLC = lumC[0], maxLC = lumC[0];
+    for (int i = 1; i < 9; i++) {
+        minLP = min(minLP, lumP[i]); maxLP = max(maxLP, lumP[i]);
+        minLC = min(minLC, lumC[i]); maxLC = max(maxLC, lumC[i]);
+    }
+    bool isLetterbox = (max(lumPrevC, lumCurrC) < 0.265f) &&
+                       ((maxLP - minLP) < 0.015f) &&
+                       ((maxLC - minLC) < 0.015f) &&
+                       (fabs(lumPrevC - lumCurrC) < 0.015f);
+    if (!isLetterbox) {
+        // sceneStats: [0]=activeBlocks, [1]=sum(sadF*1000), [2]=badBlocks, [3]=sum(confF*1000)
+        atomic_fetch_add_explicit(&sadAccum[0], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&sadAccum[1], uint(sValF * 1000.0f), memory_order_relaxed);
+        if (sValF > 0.065f || (confF < 0.25f && sValF > 0.030f)) {
+            atomic_fetch_add_explicit(&sadAccum[2], 1u, memory_order_relaxed);
+        }
+        atomic_fetch_add_explicit(&sadAccum[3], uint(confF * 1000.0f), memory_order_relaxed);
+    }
 }
 
 // Kernel 4a: Clear midpoint projection buffer
@@ -773,11 +791,22 @@ kernel void k_mc_warp_plane(
 {
     if (gid.x >= p.w || gid.y >= p.h) return;
 
-    float meanSad = float(sadAccum[0]) / (1000.0f * float(p.gridW * p.gridH));
+    uint activeBlocks = sadAccum[0];
     uint outIdx = gid.y * p.stride + gid.x;
 
-    // Scene cut protection
-    if (meanSad > p.sceneThresh) {
+    // Multi-metric scene-cut protection (active-area SAD + bad-block ratio + bidirectional flow collapse)
+    bool isSceneCut = false;
+    if (activeBlocks >= 100u) {
+        float invAct = 1.0f / float(activeBlocks);
+        float meanSad  = float(sadAccum[1]) * (0.001f * invAct);
+        float badRatio = float(sadAccum[2]) * invAct;
+        float meanConf = float(sadAccum[3]) * (0.001f * invAct);
+        isSceneCut = (meanSad > p.sceneThresh) ||
+                     (badRatio > 0.18f && meanConf < 0.62f) ||
+                     (meanSad > 0.032f && meanConf < 0.50f);
+    }
+
+    if (isSceneCut) {
         if (p.is16bit) {
             out16[outIdx] = (p.t < 0.5f) ? prev16[outIdx] : curr16[outIdx];
         } else {
@@ -1176,7 +1205,7 @@ static void encodeMotionEstimation(id<MTLComputeCommandEncoder> enc, MetalMVData
     runDir(sPrev.pyrL3, sCurr.pyrL3, sPrev.pyrL2, sCurr.pyrL2, sPrev.pyrL1, sCurr.pyrL1,
            d->mvL3Fwd, d->mvL2Fwd, d->mvL1FwdRaw, d->sadFwdTex, d->globalMVFwdBuf);
 
-    *(uint32_t *)d->sadAccumBuf.contents = 0;
+    memset(d->sadAccumBuf.contents, 0, sizeof(uint32_t) * 4);
 
     struct { uint32_t gridW, gridH, blkSizeL0; } mp = { d->gridW_L1, d->gridH_L1, 16 };
     [enc setTexture:d->mvL1FwdRaw atIndex:0];
@@ -1229,7 +1258,7 @@ static void encodeProjectAndWarp(id<MTLComputeCommandEncoder> enc, MetalMVData *
 
     WarpParamsCPU wy = { (uint32_t)d->inVi.width, (uint32_t)d->inVi.height, d->strideY,
                          d->gridW_L1, d->gridH_L1, (uint32_t)d->is16bit, d->maxVal,
-                         t, 1.0f, 16.0f, 0.20f };
+                         t, 1.0f, 16.0f, 0.090f };
     [enc setBuffer:sPrev.bufY offset:0 atIndex:0];
     [enc setBuffer:sCurr.bufY offset:0 atIndex:1];
     [enc setBuffer:d->outY offset:0 atIndex:2];
@@ -1246,7 +1275,7 @@ static void encodeProjectAndWarp(id<MTLComputeCommandEncoder> enc, MetalMVData *
     // U & V planes (blkSizePlane = 8.0, mvScale = 0.5)
     WarpParamsCPU wuv = { d->cw, d->ch, d->strideUV,
                           d->gridW_L1, d->gridH_L1, (uint32_t)d->is16bit, d->maxVal,
-                          t, 0.5f, 8.0f, 0.20f };
+                          t, 0.5f, 8.0f, 0.090f };
     [enc setBuffer:sPrev.bufU offset:0 atIndex:0];
     [enc setBuffer:sCurr.bufU offset:0 atIndex:1];
     [enc setBuffer:d->outU offset:0 atIndex:2];
@@ -1532,7 +1561,7 @@ void appleMemcCreateMetal(
         d->mvMidClean    = makeTexture(dev, MTLPixelFormatRGBA16Float, d->gridW_L1, d->gridH_L1);
         d->sadFwdTex     = makeTexture(dev, MTLPixelFormatR16Float, d->gridW_L1, d->gridH_L1);
         d->sadBwdTex     = makeTexture(dev, MTLPixelFormatR16Float, d->gridW_L1, d->gridH_L1);
-        d->sadAccumBuf    = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        d->sadAccumBuf    = [dev newBufferWithLength:sizeof(uint32_t) * 4 options:MTLResourceStorageModeShared];
         d->globalMVFwdBuf = [dev newBufferWithLength:sizeof(float) * 2 options:MTLResourceStorageModePrivate];
         d->globalMVBwdBuf = [dev newBufferWithLength:sizeof(float) * 2 options:MTLResourceStorageModePrivate];
         d->projBuf        = [dev newBufferWithLength:(size_t)d->gridW_L1 * d->gridH_L1 * sizeof(uint32_t)
