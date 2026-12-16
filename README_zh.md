@@ -74,7 +74,7 @@ core.std.LoadPlugin("/path/to/libvs_apple_memc.dylib")
 
 # 查询可用后端与 Metal GPU 信息
 info = core.applememc.Info()
-# -> {'has_llfi': 1, 'metal_device': 'Apple M2 Max', 'version': '1.0.0'}
+# -> {'has_llfi': 1, 'metal_device': 'Apple M2 Max', 'version': '1.1.0'}
 
 # 自动选择后端
 out = core.applememc.Interpolate(clip, num=60000, den=1001, backend="auto")
@@ -96,10 +96,10 @@ out = core.applememc.Interpolate(clip, backend="llfi")
 
 `metal` 后端在单个 Metal Command Buffer 内完成运动估计与帧合成，且同一对相邻源帧之间的多个中间相位 `t` 复用已缓存的双向光流场：
 
-1. **感知三级金字塔（`L1` 1/2 -> `L2` 1/4 -> `L3` 1/8）**：构建亮度金字塔时做 `sqrt(normY)` 暗部对比度提升，增强极暗场景下的边缘匹配能力，不改变最终输出像素亮度。
-2. **双向对称全局运动估计（`L3`）**：在 `L3` 层做前/后向对称的全局平移估计（`globalBwd = -globalFwd`），并细化至 4K 下 1 px 精度。
-3. **由粗到细重叠块匹配 + 多级 3DRS 正则化**：在 16x16 网格上采用 24x24 重叠匹配窗口（36-tap 全覆盖），结合截断式对比度自适应平滑项、死区反孔径漂移约束（抑制纯竖直/水平 1D 边缘假滑动）、2D Vector Median Filter（VMF）以及 `y +/- 8` 长程竖向传播。
-4. **双向中点 `t` 投影 + 遮挡感知 Hann OBMC 合成**：将平滑后的前/后向运动场投影到目标相位 `t`（带外溢抑制与投影后 VMF 清理），最后使用 C1 连续 Hann 窗重叠块运动补偿（OBMC）、双向流可见性单侧遮挡选帧、画面边界越界检测与切镜保护合成 Y/U/V 三平面。
+1. **感知四级金字塔（`L1` 1/2 -> `L2` 1/4 -> `L3` 1/8 -> `L4` 1/16）**：构建亮度金字塔时做 `sqrt(normY)` 暗部对比度提升，增强极暗场景下的边缘匹配能力，不改变最终输出像素亮度。
+2. **双向对称全局运动估计（`L3`）**：在 `L3` 层做前/后向对称的全局平移估计（`globalBwd = -globalFwd`），并通过 threadgroup 并行子像素细化至 4K 下 1 px 精度。
+3. **由粗到细重叠块匹配 + 多级 3DRS + 8x8 轮廓细化**：在 `L4` 层执行全核并行粗搜索（4K 下 `±224 px`），经 `L3 -> L2 -> L1` 配合轮廓安全双线性父层上采样、梯度各向异性反孔径约束与多级 3DRS 正则化逐级细化，并在运动边界切分至 8x8（`L1` 上 `4x4`）网格与亮度引导 2D Vector Median Filter（VMF）。
+4. **双向中点 `t` 投影 + 遮挡感知 Hann OBMC 合成**：在 8x8 网格上将前/后向运动场投影到目标相位 `t`（带置信度加权 VMF 清理与 `>112 px/帧` 空间羽化超高速包络），最后使用 C1 连续 Hann 窗重叠块运动补偿（OBMC）、双向流可见性遮挡选帧、画面边界越界检测与多指标有效画面切镜保护合成 Y/U/V 三平面。
 
 ## 实测性能（Apple M2 Max）
 

@@ -74,7 +74,7 @@ core.std.LoadPlugin("/path/to/libvs_apple_memc.dylib")
 
 # Query available backends and Metal device
 info = core.applememc.Info()
-# -> {'has_llfi': 1, 'metal_device': 'Apple M2 Max', 'version': '1.0.0'}
+# -> {'has_llfi': 1, 'metal_device': 'Apple M2 Max', 'version': '1.1.0'}
 
 # Automatic backend selection
 out = core.applememc.Interpolate(clip, num=60000, den=1001, backend="auto")
@@ -96,10 +96,10 @@ out = core.applememc.Interpolate(clip, backend="llfi")
 
 The `metal` backend runs all motion estimation and warping passes in a single Metal command buffer per output frame (reusing the cached motion field across all fractional `t` frames within the same source pair):
 
-1. **Perceptual 3-Level Pyramid (`L1` 1/2 -> `L2` 1/4 -> `L3` 1/8)**: Applies `sqrt(normY)` luma lift on the luma pyramid so dark-scene edges retain matching contrast without altering output pixel values.
-2. **Symmetric Bidirectional Global Motion Estimation (`L3`)**: Evaluates global camera translation symmetrically (`globalBwd = -globalFwd`) with sub-pixel refinement to 1 px precision at 4K.
-3. **Coarse-to-Fine Overlapped Block Matching + Multi-Level 3DRS**: Matches a 24x24 4K overlapped support window (36 bilinear taps) on a 16x16 grid with truncated contrast-adaptive smoothness, a dead-zone anti-aperture guard against 1D edge drift, 2D Vector Median Filtering (VMF), and long-range vertical propagation (`y +/- 8` blocks).
-4. **Bidirectional `t`-Projection + Occlusion-Aware Spatial OBMC**: Splats forward and backward smoothed flows to target time `t` with spillover suppression and post-splat VMF cleanup, then warps Y/U/V planes with C1-continuous Hann raised-cosine Overlapped Block Motion Compensation (OBMC), bidirectional visibility checks for one-sided occlusion/disocclusion, screen-border bounds checks, and scene-cut protection.
+1. **Perceptual 4-Level Pyramid (`L1` 1/2 -> `L2` 1/4 -> `L3` 1/8 -> `L4` 1/16)**: Applies `sqrt(normY)` luma lift on the luma pyramid so dark-scene edges retain matching contrast without altering output pixel values.
+2. **Symmetric Bidirectional Global Motion Estimation (`L3`)**: Evaluates global camera translation symmetrically (`globalBwd = -globalFwd`) with threadgroup-parallel sub-pixel refinement to 1 px precision at 4K.
+3. **Coarse-to-Fine Overlapped Block Matching + Multi-Level 3DRS + 8x8 Silhouette Split**: Starts from a threadgroup-parallel exhaustive coarse search at `L4` (`+/-224 px` at 4K), refines through `L3 -> L2 -> L1` with silhouette-safe bilinear parent upsampling, a gradient-anisotropy anti-aperture guard, and 3DRS regularization, then splits motion boundaries to an 8x8 4K grid (`4x4` on `L1`) with luma-guided 2D Vector Median Filtering (VMF).
+4. **Bidirectional `t`-Projection + Occlusion-Aware Spatial OBMC**: Splats forward and backward flows to target time `t` on the 8x8 grid with confidence-weighted VMF cleanup and a spatially-feathered extreme-velocity envelope (`>112 px/frame`), then warps Y/U/V planes with C1-continuous Hann raised-cosine Overlapped Block Motion Compensation (OBMC), bidirectional flow-visibility occlusion checks, screen-border bounds checks, and multi-metric active-area scene-cut protection.
 
 ## Performance (Apple M2 Max)
 
