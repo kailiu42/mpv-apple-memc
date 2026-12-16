@@ -65,14 +65,14 @@ static void VS_CC appleMemcInfoCreate(
     vsapi->mapSetInt(out, "has_llfi", appleMemcHasLLFI() ? 1 : 0, maReplace);
     const char *dev = appleMemcMetalDeviceName();
     vsapi->mapSetData(out, "metal_device", dev, -1, dtUtf8, maReplace);
-    vsapi->mapSetData(out, "version", "1.0.0", -1, dtUtf8, maReplace);
+    vsapi->mapSetData(out, "version", "1.1.0", -1, dtUtf8, maReplace);
 }
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
     vspapi->configPlugin(
         "com.github.mpv-apple-memc", "applememc",
         "Apple Silicon Hardware & Metal Motion-Compensated Frame Interpolation",
-        VS_MAKE_VERSION(1, 0), VAPOURSYNTH_API_VERSION, 0, plugin);
+        VS_MAKE_VERSION(1, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
     vspapi->registerFunction(
         "Interpolate", "clip:vnode;num:int:opt;den:int:opt;backend:data:opt;", "clip:vnode;",
         appleMemcInterpolateCreate, NULL, plugin);
